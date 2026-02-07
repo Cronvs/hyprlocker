@@ -11,8 +11,8 @@ from sys import stderr, exit as sexit
 # --- Configuration ---
 HYPRLOCK_CMD = ["hyprlock"]
 SHIFT_OFFSET = 20
-EXTRA_INIT = ["pkill", "-USR1", "waybar"]
-EXTRA_EXIT = ["pkill", "-USR2", "waybar"]
+EXTRA_INIT = ["pkill", "waybar"]
+EXTRA_EXIT = ["hyprctl", "dispatch", "exec", "--", "waybar"]
 
 def get_env_var(var: str) -> str:
     val = environ.get(var)
@@ -86,7 +86,9 @@ def handle_socket_events(stop_event: Event) -> None:
                 except OSError:
                     break
 
-                if not data or not is_set():
+                if not data:
+                    continue
+                elif is_set():
                     return
 
                 buffer += data
@@ -104,7 +106,7 @@ def handle_socket_events(stop_event: Event) -> None:
                             # Check if the new monitor needs hiding
                             monitors = get_monitors()
                             for mon in monitors:
-                                if mon["id"] == monitor_name and mon["activeWorkspace"]["id"] < SHIFT_OFFSET:
+                                if ( mon["id"] == int(monitor_name) ) and ( mon["activeWorkspace"]["id"] < SHIFT_OFFSET ):
                                     if is_set():
                                         return
                                     else:
@@ -116,7 +118,7 @@ def handle_socket_events(stop_event: Event) -> None:
 
 def main() -> None:
     print("Locking session and hiding workspaces...")
-    
+
     # 1. Hide current workspaces
     move_workspaces(True)
 
