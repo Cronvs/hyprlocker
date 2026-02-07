@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+from os import environ
+from pathlib import Path
+from socket import socket, timeout, AF_UNIX, SOCK_STREAM
+from subprocess import run, DEVNULL
+from json import loads, JSONDecodeError
+from time import sleep
+from threading import Event, Thread
+from sys import stderr, exit as sexit
+
+# --- Configuration ---
+HYPRLOCK_CMD = ["hyprlock"]
+SHIFT_OFFSET = 20
+
+def get_env_var(var: str) -> str:
+    val = environ.get(var)
+    if not val:
+        print(f"Error: {var} environment variable not set. Are you running Hyprland?", file=stderr)
+        sexit(1)
+    return val
+
+def run_hyprctl(args: list) -> str:
+    """Run a hyprctl command and return stdout."""
+    try:
+        # -j for JSON output is used in specific calls, but here we handle general dispatch
+        result = run(["hyprctl"] + args, capture_output=True, text=True)
+        return result.stdout.strip()
+    except Exception as e:
+        print(f"Failed to run hyprctl {args}: {e}")
+        return ""
+
+def get_monitors() -> list:
+    """Return a list of monitor dicts from hyprctl."""
+    output = run_hyprctl(["monitors", "-j"])
+    try:
+        return loads(output)
+    except JSONDecodeError:
+        return []
+
+def shift_workspace(monitor_name: str, direction: bool) -> None:
+    """
+    Focuses the specified monitor and shifts workspace.
+    direction: 1 for +20, -1 for -20
+    """
+    offset_str = f"+{SHIFT_OFFSET}" if direction else f"-{SHIFT_OFFSET}"
+
+    # We must focus the monitor first to dispatch the workspace command to it
+    run_hyprctl(["dispatch", "focusmonitor", monitor_name])
+    run_hyprctl(["dispatch", "workspace", offset_str])
+
+def move_workspaces(up: bool) -> None:
+    """Move all active monitors to +20 workspace."""
+    monitors = get_monitors()
+    for mon in monitors:
+        # Only shift if we are in a 'normal' range (e.g., < 20) to prevent double shifting
+        if up == (mon["activeWorkspace"]["id"] < SHIFT_OFFSET):
+            shift_workspace(str(mon["id"]), up)
+
+def handle_socket_events(stop_event: Event) -> None:
+    """Listen to Hyprland socket2 for monitor events."""
+    is_set = stop_event.is_set
+
+    signature = get_env_var("HYPRLAND_INSTANCE_SIGNATURE")
+    runtime_dir = get_env_var("XDG_RUNTIME_DIR")
+    socket_path = Path(f"{runtime_dir}/hypr/{signature}/.socket2.sock")
+
+    if not socket_path.is_socket():
+        print(f"Error: Socket not found at {socket_path}")
+        return
+
+    try:
+        with socket(AF_UNIX, SOCK_STREAM) as client:
+            client.connect(str(socket_path))
+            client.settimeout(1.0)
+            recv = client.recv
+            buffer = ""
+
+            while not is_set():
+                # Non-blocking check or short timeout to allow checking stop_event
+                try:
+                    data = recv(4096).decode('utf-8', errors='ignore')
+                except timeout:
+                    continue
+                except OSError:
+                    break
+
+                if not data or not is_set():
+                    return
+
+                buffer += data
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    # Event format: EVENT>>DATA
+                    if ">>" in line:
+                        event, payload = line.split(">>", 1)
+                        if event == "monitoraddedv2":
+                            # Payload is the monitor name (e.g., DP-1)
+                            monitor_name, _ = payload.strip().split(",", 1)
+                            # Give Hyprland a split second to initialize the workspace on the new monitor
+                            sleep(0.5) 
+
+                            # Check if the new monitor needs hiding
+                            monitors = get_monitors()
+                            for mon in monitors:
+                                if mon["id"] == monitor_name and mon["activeWorkspace"]["id"] < SHIFT_OFFSET:
+                                    if is_set():
+                                        return
+                                    else:
+                                        print(f"New monitor detected ({monitor_name}), hiding workspace...")
+                                        shift_workspace(monitor_name, True)
+
+    except Exception as e:
+        print(f"Socket listener error: {e}")
+
+def main() -> None:
+    print("Locking session and hiding workspaces...")
+    
+    # 1. Hide current workspaces
+    move_workspaces(True)
+
+    # 2. Start the socket listener in a background thread
+    stop_event = Event()
+    listener_thread = Thread(target=handle_socket_events, args=(stop_event,))
+    listener_thread.start()
+
+    # 3. Run hyprlock (blocking)
+    try:
+        run(HYPRLOCK_CMD, stdout=DEVNULL)
+    except KeyboardInterrupt:
+        pass # Allow manual kill without tracebacks
+    except FileNotFoundError:
+        print("Error: 'hyprlock' command not found.")
+
+    # 4. Cleanup and Restore workspaces
+    print("Unlocking and restoring workspaces...")
+    stop_event.set()
+
+    # Move spaces while we wait for thread anyhow.
+    move_workspaces(False)
+
+    # Terminate thread
+    listener_thread.join(timeout=2.0)
+
+if __name__ == "__main__":
+    main()
