@@ -11,6 +11,8 @@ from sys import stderr, exit as sexit
 # --- Configuration ---
 HYPRLOCK_CMD = ["hyprlock"]
 SHIFT_OFFSET = 20
+EXTRA_INIT = ["pkill", "-USR1", "waybar"]
+EXTRA_EXIT = ["pkill", "-USR2", "waybar"]
 
 def get_env_var(var: str) -> str:
     val = environ.get(var)
@@ -118,6 +120,11 @@ def main() -> None:
     # 1. Hide current workspaces
     move_workspaces(True)
 
+    try:
+        run(EXTRA_INIT, stdout=DEVNULL)
+    except Exception as e:
+        print(f"Failed to run extra init {EXTRA_INIT}: {e}")
+
     # 2. Start the socket listener in a background thread
     stop_event = Event()
     listener_thread = Thread(target=handle_socket_events, args=(stop_event,))
@@ -136,6 +143,11 @@ def main() -> None:
     stop_event.set()
 
     # Move spaces while we wait for thread anyhow.
+    try:
+        run(EXTRA_EXIT, stdout=DEVNULL)
+    except Exception as e:
+        print(f"Failed to run extra exit {EXTRA_EXIT}: {e}")
+
     move_workspaces(False)
 
     # Terminate thread
